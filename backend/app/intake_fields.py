@@ -257,6 +257,46 @@ class TrackingInput(Intake):
     )
 
 
+class HandoverInput(Intake):
+    '接力承运人在分段交接中核对承运段次和货件数量，由负责人执行确认交接。'
+    field_1: str = Field(
+        alias='调度单号',
+        min_length=1,
+    )
+    field_2: str = Field(
+        alias='承运段次',
+        min_length=1,
+    )
+    field_3: str = Field(
+        alias='交付方',
+        min_length=1,
+    )
+    field_4: str = Field(
+        alias='接收方',
+        min_length=1,
+    )
+    field_5: str = Field(
+        alias='货件数量',
+        min_length=1,
+    )
+    field_6: str | None = Field(
+        alias='登记编号',
+        default=None,
+    )
+    field_7: str | None = Field(
+        alias='负责人',
+        default=None,
+    )
+    field_8: str | None = Field(
+        alias='生效版本',
+        default=None,
+    )
+    field_9: str | None = Field(
+        alias='备注说明',
+        default=None,
+    )
+
+
 class ReceiptInput(Intake):
     '收货人在签收回执中核对收货人和签收时间，由负责人执行确认签收。'
     field_1: str = Field(
@@ -661,6 +701,7 @@ PAYLOADS = {
     'dispatch': DispatchInput,
     'waybill': WaybillInput,
     'tracking': TrackingInput,
+    'handover': HandoverInput,
     'receipt': ReceiptInput,
     'incident': IncidentInput,
     'settlement': SettlementInput,

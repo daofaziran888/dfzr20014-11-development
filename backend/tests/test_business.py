@@ -1,4 +1,4 @@
-"""确定性业务测试：覆盖18个模块的创建、校验、跨模块联动和业务规则。"""
+"""确定性业务测试：覆盖19个模块的创建、校验、跨模块联动和业务规则。"""
 from __future__ import annotations
 
 import importlib
@@ -186,6 +186,258 @@ class TestServicesRealDB(unittest.TestCase):
         })
         self.assertEqual(missing, [])
         self.assertIsNotNone(entry)
+
+    # ── 分段交接凭证 ──
+
+    def test_handover_create_and_confirm(self):
+        from app.services.handover import HandoverService
+        svc = HandoverService()
+        entry, missing = svc.create_entry({
+            "调度单号": "2", "承运段次": "1", "交付方": "武汉发货仓",
+            "接收方": "顺达物流", "货件数量": 30,
+        })
+        self.assertEqual(missing, [])
+        self.assertEqual(entry["status"], "草稿")
+        self.assertEqual(entry["登记编号"], f"HAND-{entry['id']:04d}")
+        claimed, _ = svc.run_action(entry["id"], "领取回执")
+        self.assertEqual(claimed["status"], "待确认")
+        confirmed, _ = svc.run_action(entry["id"], "确认交接")
+        self.assertEqual(confirmed["status"], "已确认")
+        self.assertFalse(confirmed["pending"])
+
+    def test_handover_validation(self):
+        from app.services.handover import HandoverService
+        svc = HandoverService()
+        entry, missing = svc.create_entry({
+            "调度单号": "999", "承运段次": "1", "交付方": "甲",
+            "接收方": "乙", "货件数量": 10,
+        })
+        self.assertIsNone(entry)
+        self.assertIn("不存在", missing[0])
+        entry, missing = svc.create_entry({
+            "调度单号": "2", "承运段次": "0", "交付方": "甲",
+            "接收方": "乙", "货件数量": 10,
+        })
+        self.assertIsNone(entry)
+        self.assertIn("承运段次", missing[0])
+        entry, missing = svc.create_entry({
+            "调度单号": "2", "承运段次": "1", "交付方": "甲",
+            "接收方": "乙", "货件数量": 0,
+        })
+        self.assertIsNone(entry)
+        self.assertIn("货件数量", missing[0])
+
+    def test_confirmed_handover_keeps_original_carrier(self):
+        """已成立的第一段交接保持原承运人和数量，同内容重投返回原记录。"""
+        from app.services.handover import HandoverService
+        svc = HandoverService()
+        # 种子数据：调度单1第1段交接已确认（快捷货运，50件）
+        entry, missing = svc.create_entry({
+            "调度单号": "1", "承运段次": "1", "交付方": "上海发货仓",
+            "接收方": "别人", "货件数量": 50,
+        })
+        self.assertIsNone(entry)
+        self.assertIn("不能改派", missing[0])
+        original = svc.get_entry(1)
+        self.assertEqual(original["接收方"], "快捷货运")
+        self.assertEqual(original["货件数量"], 50)
+        self.assertEqual(original["status"], "已确认")
+        again, missing = svc.create_entry({
+            "调度单号": "1", "承运段次": "1", "交付方": "上海发货仓",
+            "接收方": "快捷货运", "货件数量": 50,
+        })
+        self.assertEqual(missing, [])
+        self.assertEqual(again["id"], 1)
+
+    def test_reassign_issues_new_receipt_and_voids_old(self):
+        """改派后旧领货回执作废，新回执注明本段原办理人，同段只留一张生效凭证。"""
+        from app.services.handover import HandoverService
+        from app.store import store
+        svc = HandoverService()
+        # 种子数据：调度单1第2段待确认（原接收方顺达物流）
+        entry, missing = svc.create_entry({
+            "调度单号": "1", "承运段次": "2", "交付方": "快捷货运",
+            "接收方": "丙", "货件数量": 50,
+        })
+        self.assertEqual(missing, [])
+        self.assertEqual(entry["接收方"], "丙")
+        self.assertEqual(entry["改派自"], "顺达物流")
+        old = svc.get_entry(2)
+        self.assertEqual(old["status"], "已改派")
+        # 旧领货回执重投不能接货
+        result, msg = svc.run_action(2, "确认交接")
+        self.assertIsNone(result)
+        self.assertIn("改派", msg)
+        # 新回执可以领取并确认接货
+        svc.run_action(entry["id"], "领取回执")
+        result, _ = svc.run_action(entry["id"], "确认交接")
+        self.assertEqual(result["status"], "已确认")
+        active = [r for r in store.rows("handover")
+                  if str(r.get("调度单号")) == "1" and str(r.get("承运段次")) == "2"
+                  and r.get("status") != "已改派"]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["接收方"], "丙")
+
+    def test_signoff_blocked_when_final_segment_unconfirmed(self):
+        """上一段交接凭证不能代替末段办整票签收。"""
+        from app.services.receipt import ReceiptService
+        from app.store import store
+        svc = ReceiptService()
+        # 种子数据：调度单1第1段已确认、第2段（末段）仅待确认
+        entry, _ = svc.create_entry({
+            "运单号": "1", "收货人": "刘建", "签收时间": "2026-12-10 14:00"
+        })
+        result, msg = svc.run_action(entry["id"], "确认签收")
+        self.assertIsNone(result)
+        self.assertIn("末段", msg)
+        self.assertIn("上一段", msg)
+        self.assertEqual(store.find("waybill", 1)["签收状态"], "未签收")
+
+    def test_signoff_without_segmentation_still_works(self):
+        """非分段运输的运单保持原有签收流程。"""
+        from app.services.receipt import ReceiptService
+        from app.services.waybill import WaybillService
+        from app.store import store
+        wb, _ = WaybillService().create_entry({
+            "调度单号": "D-001", "实际装车时间": "2026-12-01 09:00",
+            "预计到达": "2026-12-05 18:00",
+        })
+        svc = ReceiptService()
+        entry, _ = svc.create_entry({
+            "运单号": str(wb["id"]), "收货人": "张三", "签收时间": "2026-12-10 14:00"
+        })
+        result, _ = svc.run_action(entry["id"], "确认签收")
+        self.assertIsNotNone(result)
+        self.assertEqual(store.find("waybill", wb["id"])["签收状态"], "已签收")
+
+    def test_segmented_signoff_after_reassign(self):
+        """改派后只有新回执能接货；收货方凭末段交接凭证整票签收，调度关闭该段。"""
+        from app.services.handover import HandoverService
+        from app.services.receipt import ReceiptService
+        from app.store import store
+        hand_svc = HandoverService()
+        # 种子数据：调度单1第1段已确认（快捷货运），第2段原派顺达物流（待确认）
+        new_voucher, missing = hand_svc.create_entry({
+            "调度单号": "1", "承运段次": "2", "交付方": "快捷货运",
+            "接收方": "丙", "货件数量": 50,
+        })
+        self.assertEqual(missing, [])
+        # 顺达物流的旧回执重投失败，丙的新回执确认接货
+        result, _ = hand_svc.run_action(2, "确认交接")
+        self.assertIsNone(result)
+        hand_svc.run_action(new_voucher["id"], "领取回执")
+        confirmed, _ = hand_svc.run_action(new_voucher["id"], "确认交接")
+        self.assertEqual(confirmed["status"], "已确认")
+        # 收货方整票签收：核验实际末段承运人和交货件
+        rec_svc = ReceiptService()
+        rec, _ = rec_svc.create_entry({
+            "运单号": "1", "收货人": "刘建", "签收时间": "2026-12-10 14:00"
+        })
+        signed, msg = rec_svc.run_action(rec["id"], "确认签收")
+        self.assertIsNotNone(signed, msg)
+        wb = store.find("waybill", 1)
+        self.assertEqual(wb["签收状态"], "已签收")
+        self.assertEqual(wb["末段承运人"], "丙")
+        self.assertEqual(wb["交货件数"], 50)
+        disp = store.find("dispatch", 1)
+        self.assertEqual(disp["段关闭状态"], "已关闭")
+
+    def test_segment_relay_reassign_race(self):
+        """上一段送到与改派同时发生：乙的旧回执与丙的新回执只有一笔能接着办签收。"""
+        import threading
+        from app.services.dispatch import DispatchService
+        from app.services.handover import HandoverService
+        from app.services.receipt import ReceiptService
+        from app.store import store
+
+        disp_svc = DispatchService()
+        disp, _ = disp_svc.create_entry({
+            "承运商": "快捷货运", "分配运单": "1", "车辆编号": "沪A12345",
+            "发车时间": "2026-12-01 08:00",
+        })
+        disp_svc.run_action(disp["id"], "下发调度")
+        dispatch_id = str(disp["id"])
+        waybill = next(w for w in store.rows("waybill")
+                       if str(w.get("调度单号")) == dispatch_id)
+
+        hand_svc = HandoverService()
+        # 第一段交接已成立
+        seg1, _ = hand_svc.create_entry({
+            "调度单号": dispatch_id, "承运段次": "1", "交付方": "上海发货仓",
+            "接收方": "快捷货运", "货件数量": 50,
+        })
+        hand_svc.run_action(seg1["id"], "领取回执")
+        hand_svc.run_action(seg1["id"], "确认交接")
+        # 第二段原派给乙，乙已领取回执
+        seg2_yi, _ = hand_svc.create_entry({
+            "调度单号": dispatch_id, "承运段次": "2", "交付方": "快捷货运",
+            "接收方": "乙", "货件数量": 50,
+        })
+        hand_svc.run_action(seg2_yi["id"], "领取回执")
+
+        barrier = threading.Barrier(2)
+        outcome: dict = {}
+
+        def reassign_to_bing():
+            barrier.wait()
+            entry, _ = hand_svc.create_entry({
+                "调度单号": dispatch_id, "承运段次": "2", "交付方": "快捷货运",
+                "接收方": "丙", "货件数量": 50,
+            })
+            outcome["丙登记"] = entry
+
+        def yi_confirms_with_old_receipt():
+            barrier.wait()
+            entry, _ = hand_svc.run_action(seg2_yi["id"], "确认交接")
+            outcome["乙确认"] = entry
+
+        threads = [threading.Thread(target=reassign_to_bing),
+                   threading.Thread(target=yi_confirms_with_old_receipt)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        yi_won = outcome["乙确认"] is not None
+        bing_won = outcome["丙登记"] is not None
+        # 对这批货只有一个人能以第二段承运方身份接收
+        self.assertNotEqual(yi_won, bing_won)
+        active = [r for r in store.rows("handover")
+                  if str(r.get("调度单号")) == dispatch_id
+                  and str(r.get("承运段次")) == "2"
+                  and r.get("status") != "已改派"]
+        self.assertEqual(len(active), 1)
+
+        # 输家重投旧回执不会改变结果；查哪一笔能接着办签收
+        again, _ = hand_svc.run_action(seg2_yi["id"], "确认交接")
+        if bing_won:
+            self.assertIsNone(again)  # 乙的旧回执已改派作废
+            winner = outcome["丙登记"]
+            self.assertEqual(winner.get("改派自"), "乙")
+            hand_svc.run_action(winner["id"], "领取回执")
+            hand_svc.run_action(winner["id"], "确认交接")
+            expected_carrier = "丙"
+        else:
+            self.assertIsNotNone(again)  # 乙已确认，重投幂等返回原记录
+            expected_carrier = "乙"
+        # 已经成立的第一段交接保持原承运人和数量
+        seg1_after = hand_svc.get_entry(seg1["id"])
+        self.assertEqual(seg1_after["接收方"], "快捷货运")
+        self.assertEqual(seg1_after["货件数量"], 50)
+        self.assertEqual(seg1_after["status"], "已确认")
+        # 末段确认后收货方整票签收，通知调度关闭该段
+        rec_svc = ReceiptService()
+        rec, _ = rec_svc.create_entry({
+            "运单号": str(waybill["id"]), "收货人": "刘建",
+            "签收时间": "2026-12-10 14:00",
+        })
+        signed, msg = rec_svc.run_action(rec["id"], "确认签收")
+        self.assertIsNotNone(signed, msg)
+        wb_after = store.find("waybill", waybill["id"])
+        self.assertEqual(wb_after["签收状态"], "已签收")
+        self.assertEqual(wb_after["末段承运人"], expected_carrier)
+        self.assertEqual(wb_after["交货件数"], 50)
+        self.assertEqual(store.find("dispatch", disp["id"])["段关闭状态"], "已关闭")
 
     def test_incident_type_validation(self):
         from app.services.incident import IncidentService
@@ -533,6 +785,7 @@ class TestServicesRealDB(unittest.TestCase):
         from app.services.dispatch import DispatchService
         from app.services.waybill import WaybillService
         from app.services.tracking import TrackingService
+        from app.services.handover import HandoverService
         from app.services.receipt import ReceiptService
         from app.services.incident import IncidentService
         from app.services.settlement import SettlementService
@@ -547,7 +800,8 @@ class TestServicesRealDB(unittest.TestCase):
 
         services = [
             ShipmentService(), CarrierService(), BidService(), MatchService(),
-            DispatchService(), WaybillService(), TrackingService(), ReceiptService(),
+            DispatchService(), WaybillService(), TrackingService(), HandoverService(),
+            ReceiptService(),
             IncidentService(), SettlementService(), RatingService(), RouteService(),
             CargoAuditService(), InsuranceService(), ContractShipService(),
             ReturnGoodsService(), PerformanceService(), UrgeService(),
